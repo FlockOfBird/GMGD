@@ -12,3 +12,5 @@ checkpoints/
 artifact*/
 artifacts/
 __pycache__/
+*.csv
+.pt
