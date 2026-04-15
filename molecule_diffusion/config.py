@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 class DataConfig:
     dataset_path: str = "data/bbbp_properties.csv"
     smiles_column: str = "SMILES"
-    label_column: str = "Class"
+    label_column: str | None = "Class"
     max_length: int = 160
     train_fraction: float = 0.8
     val_fraction: float = 0.1

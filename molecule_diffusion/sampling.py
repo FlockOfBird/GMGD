@@ -57,6 +57,7 @@ def _rerank_candidates(
     classifier: BBBPClassifier,
     data_config: DataConfig,
     device: torch.device,
+    use_bbbp_reranking: bool = True,
 ) -> list[dict[str, object]]:
     grouped_candidates: list[list[dict]] = []
 
@@ -76,27 +77,28 @@ def _rerank_candidates(
             )
         grouped_candidates.append(parsed_group)
 
-    valid_smiles = [
-        candidate["smiles"]
-        for group in grouped_candidates
-        for candidate in group
-        if candidate["validation"].is_valid and candidate["smiles"] is not None
-    ]
+    if use_bbbp_reranking:
+        valid_smiles = [
+            candidate["smiles"]
+            for group in grouped_candidates
+            for candidate in group
+            if candidate["validation"].is_valid and candidate["smiles"] is not None
+        ]
 
-    if valid_smiles:
-        scores = score_smiles(
-            valid_smiles,
-            chemberta_tokenizer,
-            chemberta_encoder,
-            classifier,
-            data_config,
-            device,
-        )
-        score_iter = iter(scores)
-        for group in grouped_candidates:
-            for candidate in group:
-                if candidate["validation"].is_valid and candidate["smiles"] is not None:
-                    candidate["score"] = next(score_iter)
+        if valid_smiles:
+            scores = score_smiles(
+                valid_smiles,
+                chemberta_tokenizer,
+                chemberta_encoder,
+                classifier,
+                data_config,
+                device,
+            )
+            score_iter = iter(scores)
+            for group in grouped_candidates:
+                for candidate in group:
+                    if candidate["validation"].is_valid and candidate["smiles"] is not None:
+                        candidate["score"] = next(score_iter)
 
     selected_records: list[dict[str, object]] = []
     for group in grouped_candidates:
@@ -134,6 +136,7 @@ def sample_smiles(
     guidance_max: float = 0.0,
     guidance_gamma: float = 1.0,
     num_candidates_per_latent: int = 8,
+    use_bbbp_reranking: bool = True,
     temperature: float = 1.0,
     device: torch.device | None = None,
 ) -> list[dict[str, object]]:
@@ -177,6 +180,7 @@ def sample_smiles(
                 classifier=classifier,
                 data_config=data_config,
                 device=device,
+                use_bbbp_reranking=use_bbbp_reranking,
             )
         )
 

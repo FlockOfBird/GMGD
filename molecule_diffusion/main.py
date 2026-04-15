@@ -50,6 +50,7 @@ def artifact_paths(artifact_dir: str) -> dict[str, Path]:
         "checkpoints": checkpoints,
         "config": root / "run_config.json",
         "embedding_cache": root / "embedding_cache.pt",
+        "generative_embedding_cache": root / "generative_embedding_cache.pt",
         "decoder": checkpoints / "decoder.pt",
         "diffusion": checkpoints / "diffusion.pt",
         "classifier": checkpoints / "classifier.pt",
@@ -136,24 +137,37 @@ def make_configs(
     )
 
 
+def make_generative_data_config(args) -> DataConfig:
+    return DataConfig(
+        dataset_path=args.generative_dataset_path,
+        smiles_column=args.generative_smiles_column,
+        label_column=None,
+        max_length=args.max_length,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        split_strategy=args.generative_split_strategy,
+        canonicalize_smiles=not args.disable_canonicalize,
+    )
+
+
 def save_run_config(paths: dict[str, Path], payload: dict) -> None:
     ensure_dir(paths["root"])
     ensure_dir(paths["checkpoints"])
     save_json(paths["config"], payload)
 
 
-def prepare_embeddings(paths: dict[str, Path], data_config: DataConfig, encoder_config: EncoderConfig, device: torch.device) -> dict:
-    if paths["embedding_cache"].exists():
-        cached_payload = torch.load(paths["embedding_cache"], map_location="cpu", weights_only=False)
+def prepare_embeddings(cache_path: Path, data_config: DataConfig, encoder_config: EncoderConfig, device: torch.device) -> dict:
+    if cache_path.exists():
+        cached_payload = torch.load(cache_path, map_location="cpu", weights_only=False)
         if (
             cached_payload.get("decoder_target") == "SELFIES"
             and "selfies_vocabulary" in cached_payload
             and all("selfies_ids" in split_payload for split_payload in cached_payload.get("splits", {}).values())
+            and cached_payload.get("data_config") == data_config.to_dict()
+            and cached_payload.get("encoder_config") == encoder_config.to_dict()
         ):
             return cached_payload
 
-    ensure_dir(paths["root"])
-    ensure_dir(paths["checkpoints"])
     splits = build_data_bundle(data_config)
     split_frames = {}
     for split_name in ["train", "val", "test"]:
@@ -184,23 +198,47 @@ def prepare_embeddings(paths: dict[str, Path], data_config: DataConfig, encoder_
             "max_length": selfies_vocabulary.max_length,
         },
         "splits": {
-            name: {
-                "smiles": split.smiles,
-                "selfies": split_frames[name]["SELFIES"].astype(str).tolist(),
-                "labels": split.labels,
-                "input_ids": split.input_ids,
-                "attention_mask": split.attention_mask,
-                "embeddings": split.embeddings,
-                "selfies_ids": encode_selfies_batch(
-                    split_frames[name]["SELFIES"].astype(str).tolist(),
-                    selfies_vocabulary,
-                ),
-            }
+            name: (
+                {
+                    "smiles": split.smiles,
+                    "selfies": split_frames[name]["SELFIES"].astype(str).tolist(),
+                    "input_ids": split.input_ids,
+                    "attention_mask": split.attention_mask,
+                    "embeddings": split.embeddings,
+                    "selfies_ids": encode_selfies_batch(
+                        split_frames[name]["SELFIES"].astype(str).tolist(),
+                        selfies_vocabulary,
+                    ),
+                }
+                | ({"labels": split.labels} if split.labels is not None else {})
+            )
             for name, split in encoded_splits.items()
         },
     }
-    torch.save(payload, paths["embedding_cache"])
+    torch.save(payload, cache_path)
     return payload
+
+
+def prepare_property_embeddings(
+    paths: dict[str, Path],
+    data_config: DataConfig,
+    encoder_config: EncoderConfig,
+    device: torch.device,
+) -> dict:
+    ensure_dir(paths["root"])
+    ensure_dir(paths["checkpoints"])
+    return prepare_embeddings(paths["embedding_cache"], data_config, encoder_config, device)
+
+
+def prepare_generative_embeddings(
+    paths: dict[str, Path],
+    generative_data_config: DataConfig,
+    encoder_config: EncoderConfig,
+    device: torch.device,
+) -> dict:
+    ensure_dir(paths["root"])
+    ensure_dir(paths["checkpoints"])
+    return prepare_embeddings(paths["generative_embedding_cache"], generative_data_config, encoder_config, device)
 
 
 def instantiate_decoder(checkpoint_path: Path, device: torch.device) -> EmbeddingToSelfiesDecoder:
@@ -263,18 +301,21 @@ def command_prepare_embeddings(args) -> None:
     configs = make_configs(args)
     data_config, encoder_config, decoder_config, diffusion_config, classifier_config, latent_head_config, training_config = configs
     del decoder_config, diffusion_config, classifier_config, latent_head_config
+    generative_data_config = make_generative_data_config(args)
     device = resolve_device(training_config.device)
     set_seed(data_config.seed)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    property_payload = prepare_property_embeddings(paths, data_config, encoder_config, device)
+    generative_payload = prepare_generative_embeddings(paths, generative_data_config, encoder_config, device)
     save_run_config(
         paths,
         {
-            "data_config": data_config.to_dict(),
+            "property_data_config": data_config.to_dict(),
+            "generative_data_config": generative_data_config.to_dict(),
             "encoder_config": encoder_config.to_dict(),
             "training_config": training_config.to_dict(),
-            "latent_dim": payload["latent_dim"],
-            "decoder_target": payload["decoder_target"],
+            "latent_dim": generative_payload["latent_dim"],
+            "decoder_target": generative_payload["decoder_target"],
         },
     )
 
@@ -282,14 +323,25 @@ def command_prepare_embeddings(args) -> None:
 def command_train_decoder(args) -> None:
     configs = make_configs(args)
     data_config, encoder_config, decoder_config, diffusion_config, classifier_config, latent_head_config, training_config = configs
-    del diffusion_config, classifier_config, latent_head_config
+    del data_config, diffusion_config, classifier_config, latent_head_config
+    generative_data_config = make_generative_data_config(args)
     device = resolve_device(training_config.device)
-    set_seed(data_config.seed)
+    set_seed(generative_data_config.seed)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_generative_embeddings(paths, generative_data_config, encoder_config, device)
     latent_dim = int(payload["latent_dim"])
-    train_loader = split_payload_to_loader(payload["splits"]["train"], data_config.batch_size, True, data_config.num_workers)
-    val_loader = split_payload_to_loader(payload["splits"]["val"], data_config.batch_size, False, data_config.num_workers)
+    train_loader = split_payload_to_loader(
+        payload["splits"]["train"],
+        generative_data_config.batch_size,
+        True,
+        generative_data_config.num_workers,
+    )
+    val_loader = split_payload_to_loader(
+        payload["splits"]["val"],
+        generative_data_config.batch_size,
+        False,
+        generative_data_config.num_workers,
+    )
     selfies_vocabulary = SelfiesVocabulary.from_tokens(
         payload["selfies_vocabulary"]["tokens"],
         max_length=payload["selfies_vocabulary"]["max_length"],
@@ -315,17 +367,28 @@ def command_train_decoder(args) -> None:
 def command_train_diffusion(args) -> None:
     configs = make_configs(args)
     data_config, encoder_config, decoder_config, diffusion_config, classifier_config, latent_head_config, training_config = configs
-    del decoder_config, classifier_config, latent_head_config
+    del data_config, decoder_config, classifier_config, latent_head_config
+    generative_data_config = make_generative_data_config(args)
     device = resolve_device(training_config.device)
-    set_seed(data_config.seed)
+    set_seed(generative_data_config.seed)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_generative_embeddings(paths, generative_data_config, encoder_config, device)
     if not paths["decoder"].exists():
         raise FileNotFoundError("Decoder checkpoint is required before training diffusion.")
     latent_dim = int(payload["latent_dim"])
     diffusion_config.latent_dim = latent_dim
-    train_loader = split_payload_to_loader(payload["splits"]["train"], data_config.batch_size, True, data_config.num_workers)
-    val_loader = split_payload_to_loader(payload["splits"]["val"], data_config.batch_size, False, data_config.num_workers)
+    train_loader = split_payload_to_loader(
+        payload["splits"]["train"],
+        generative_data_config.batch_size,
+        True,
+        generative_data_config.num_workers,
+    )
+    val_loader = split_payload_to_loader(
+        payload["splits"]["val"],
+        generative_data_config.batch_size,
+        False,
+        generative_data_config.num_workers,
+    )
 
     model = LatentDenoiser(diffusion_config).to(device)
     schedule = DiffusionSchedule(diffusion_config).to(device)
@@ -345,7 +408,7 @@ def command_train_classifier(args) -> None:
     device = resolve_device(training_config.device)
     set_seed(data_config.seed)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_property_embeddings(paths, data_config, encoder_config, device)
     latent_dim = int(payload["latent_dim"])
     train_loader = split_payload_to_loader(payload["splits"]["train"], data_config.batch_size, True, data_config.num_workers)
     val_loader = split_payload_to_loader(payload["splits"]["val"], data_config.batch_size, False, data_config.num_workers)
@@ -370,7 +433,7 @@ def command_train_latent_head(args) -> None:
     device = resolve_device(training_config.device)
     set_seed(data_config.seed)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_property_embeddings(paths, data_config, encoder_config, device)
     latent_dim = int(payload["latent_dim"])
 
     if latent_head_config.distill_from_classifier:
@@ -417,9 +480,10 @@ def command_sample(args) -> None:
     configs = make_configs(args)
     data_config, encoder_config, decoder_config, diffusion_config, classifier_config, latent_head_config, training_config = configs
     del decoder_config, diffusion_config, classifier_config, latent_head_config
+    generative_data_config = make_generative_data_config(args)
     device = resolve_device(training_config.device)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_generative_embeddings(paths, generative_data_config, encoder_config, device)
     tokenizer = load_chemberta_tokenizer(encoder_config)
     encoder = PretrainedChemBERTaEncoder(encoder_config).to(device)
     decoder = instantiate_decoder(paths["decoder"], device)
@@ -452,6 +516,7 @@ def command_sample(args) -> None:
         guidance_max=sampling_config.guidance_max,
         guidance_gamma=sampling_config.guidance_gamma,
         num_candidates_per_latent=sampling_config.num_candidates_per_latent,
+        use_bbbp_reranking=not args.disable_bbbp_reranking,
         temperature=sampling_config.temperature,
         device=device,
     )
@@ -476,9 +541,10 @@ def command_evaluate(args) -> None:
     configs = make_configs(args)
     data_config, encoder_config, decoder_config, diffusion_config, classifier_config, latent_head_config, training_config = configs
     del decoder_config, diffusion_config, latent_head_config
+    generative_data_config = make_generative_data_config(args)
     device = resolve_device(training_config.device)
     paths = artifact_paths(training_config.artifact_dir)
-    payload = prepare_embeddings(paths, data_config, encoder_config, device)
+    payload = prepare_generative_embeddings(paths, generative_data_config, encoder_config, device)
     tokenizer = load_chemberta_tokenizer(encoder_config)
     encoder = PretrainedChemBERTaEncoder(encoder_config).to(device)
     classifier = instantiate_classifier(paths["classifier"], device)
@@ -504,6 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_shared_arguments(subparser: argparse.ArgumentParser) -> None:
         subparser.add_argument("--dataset-path", default="data/bbbp_properties.csv")
+        subparser.add_argument("--generative-dataset-path", default="data/250k_zinc_clean.csv")
         subparser.add_argument("--artifact-dir", default="artifacts")
         subparser.add_argument("--device", default="cuda")
         subparser.add_argument("--epochs", type=int, default=10)
@@ -515,6 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--seed", type=int, default=42)
         subparser.add_argument("--split-strategy", default="scaffold", choices=["scaffold", "stratified"])
         subparser.add_argument("--disable-canonicalize", action="store_true")
+        subparser.add_argument("--generative-smiles-column", default="smiles")
+        subparser.add_argument("--generative-split-strategy", default="scaffold", choices=["scaffold"])
 
         subparser.add_argument("--encoder-name", default="DeepChem/ChemBERTa-100M-MLM")
         subparser.add_argument("--pooling", default="mean", choices=["mean", "cls"])
@@ -562,6 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     sample_parser.add_argument("--guidance-max", type=float, default=1.0)
     sample_parser.add_argument("--guidance-gamma", type=float, default=1.0)
     sample_parser.add_argument("--num-candidates-per-latent", type=int, default=8)
+    sample_parser.add_argument("--disable-bbbp-reranking", action="store_true")
     sample_parser.add_argument("--classifier-threshold", type=float, default=0.5)
     sample_parser.add_argument("--strict-threshold", type=float, default=0.8)
     sample_parser.add_argument("--temperature", type=float, default=1.0)

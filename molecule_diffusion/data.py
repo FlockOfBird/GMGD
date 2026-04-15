@@ -43,8 +43,19 @@ def _scaffold_key(smiles: str) -> str:
 
 def load_smiles_dataframe(config: DataConfig) -> pd.DataFrame:
     dataframe = pd.read_csv(Path(config.dataset_path))
-    dataframe = dataframe[[config.smiles_column, config.label_column]].dropna().copy()
-    dataframe[config.label_column] = dataframe[config.label_column].astype(float)
+    required_columns = [config.smiles_column]
+    if config.label_column is not None:
+        if config.label_column not in dataframe.columns:
+            raise KeyError(f"Label column '{config.label_column}' not found in {config.dataset_path}")
+        required_columns.append(config.label_column)
+
+    dataframe = dataframe[required_columns].copy()
+    if config.label_column is not None:
+        dataframe = dataframe.dropna(subset=[config.smiles_column, config.label_column])
+        dataframe[config.label_column] = dataframe[config.label_column].astype(float)
+    else:
+        dataframe = dataframe.dropna(subset=[config.smiles_column])
+
     cleaned_smiles = [
         _normalize_smiles(smiles, canonicalize=config.canonicalize_smiles)
         for smiles in dataframe[config.smiles_column].tolist()
@@ -58,6 +69,8 @@ def load_smiles_dataframe(config: DataConfig) -> pd.DataFrame:
 
 
 def _stratified_split(dataframe: pd.DataFrame, config: DataConfig) -> DatasetSplit:
+    if config.label_column is None:
+        raise ValueError("Stratified splitting requires a label column.")
     train_df, temp_df = train_test_split(
         dataframe,
         test_size=1.0 - config.train_fraction,

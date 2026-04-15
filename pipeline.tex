@@ -1,7 +1,7 @@
 \documentclass[11pt]{article}
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern}
+\usepackage{newtxtext,newtxmath}
 \usepackage{geometry}
 \geometry{margin=1in}
 \usepackage{amsmath,amssymb,amsfonts,bm,mathtools}
@@ -19,36 +19,120 @@
 \setlist[itemize]{leftmargin=1.4em}
 \setlist[enumerate]{leftmargin=1.6em}
 
-\title{Detailed Project Plan: ChemBERTa-2 Latent Diffusion with a Trainable Embedding-to-SMILES Decoder for BBBP-Guided Molecular Generation}
+\title{ChemBERTa Latent Diffusion for BBBP-Guided SMILES Generation}
 \author{}
 \date{}
 
 \begin{document}
 \maketitle
 
-\begin{abstract}
-This document specifies a complete research and implementation plan for a sequence-only molecular generation system. Molecules are represented as SMILES strings, encoded into continuous embeddings using a pretrained ChemBERTa-2 encoder, modeled with a latent diffusion model, guided toward a target property (BBBP) using a pretrained property classifier, and finally decoded back to valid SMILES using a decoder trained specifically for embedding-to-SMILES reconstruction. The document covers the architecture, objectives, training schedule, guidance mechanism, decoding strategy, datasets, and evaluation protocol in sufficient detail to serve as a direct project blueprint.
-\end{abstract}
-
 \section{Project Goal}
-The project goal is to generate SMILES strings that are likely to satisfy a single target property from MoleculeNet, namely BBBP. The system must remain sequence-only: no 2D graphs, no 3D coordinates, and no geometric diffusion components.
+The project generates molecules that are likely to have the BBBP (Blood-Brain Barrier Penetration) property using a sequence-only approach. The pipeline consists of:
 
-The pipeline has four learnable or reusable parts:
 \begin{enumerate}
-    \item a pretrained SMILES encoder (ChemBERTa-2),
-    \item a latent diffusion model trained on ChemBERTa-2 molecular embeddings,
-    \item a trainable decoder that maps latent embeddings back to SMILES,
-    \item a pretrained BBBP classifier used for denoising guidance and final property evaluation.
+    \item a frozen pretrained ChemBERTa-2 encoder that maps SMILES to continuous embeddings,
+    \item a trainable embedding-to-SELFIES Transformer decoder,
+    \item an unconditional latent diffusion model trained on ChemBERTa embeddings,
+    \item a latent property head for differentiable guidance during sampling,
+    \item a BBBP classifier for final property scoring and candidate reranking.
 \end{enumerate}
 
-The final sampling pipeline is
+The end-to-end flow is:
 \[
 \text{SMILES} \xrightarrow{\text{ChemBERTa-2}} z_0
-\xrightarrow{\text{forward diffusion}} z_t
+\xrightarrow{\text{latent diffusion}} z_t
 \xrightarrow{\text{guided reverse diffusion}} \hat z_0
-\xrightarrow{\text{decoder}} \hat x
+\xrightarrow{\text{decoder}} \text{SELFIES}
+\xrightarrow{\text{SMILES conversion}} \hat x
+\xrightarrow{\text{RDKit validation}} \text{valid molecules}
 \xrightarrow{\text{BBBP classifier}} p(y{=}1\mid \hat x).
 \]
+
+\section{DDPM (Denoising Diffusion Probabilistic Models)}
+
+DDPM (Denoising Diffusion Probabilistic Models) is a foundational formulation of diffusion models. It consists of two processes:
+
+\begin{itemize}
+    \item \textbf{Forward process}: gradually adds noise to data
+    \item \textbf{Reverse process}: learns to remove noise step-by-step
+\end{itemize}
+
+\subsubsection*{Forward Process (Diffusion)}
+
+Starting from clean data $x_0$, noise is added over $T$ steps:
+
+\begin{equation}
+q(x_t \mid x_{t-1}) = \mathcal{N}\left(x_t; \sqrt{\alpha_t} x_{t-1}, (1 - \alpha_t) I \right)
+\end{equation}
+
+Where $\alpha_t$ is Noise schedule parameter which controls how much noise is added at step $t$. This results in a sequence:
+\[
+x_0 \rightarrow x_1 \rightarrow \cdots \rightarrow x_T
+\]
+
+A key property allows direct sampling from $x_0$:
+
+\begin{equation}
+x_t = \sqrt{\bar{\alpha}_t} x_0 + \sqrt{1 - \bar{\alpha}_t} \epsilon, \quad \epsilon \sim \mathcal{N}(0, I)
+\end{equation}
+
+where:
+\[
+\bar{\alpha}_t = \prod_{i=1}^t \alpha_i
+\]
+
+As $t \to T$, $x_T$ approaches pure Gaussian noise.
+
+\subsubsection*{Reverse Process (Denoising)}
+
+The reverse process is learned using a neural network:
+
+\begin{equation}
+p_\theta(x_{t-1} \mid x_t) = \mathcal{N}(x_{t-1}; \mu_\theta(x_t, t), \Sigma_\theta(x_t, t))
+\end{equation}
+
+In practice:
+\begin{itemize}
+    \item The variance is fixed or simplified
+    \item The model predicts the \textbf{noise} instead of the mean
+\end{itemize}
+
+The mean is parameterized as:
+
+\begin{equation}
+\mu_\theta(x_t, t) = \frac{1}{\sqrt{\alpha_t}} \left(x_t - \frac{1 - \alpha_t}{\sqrt{1 - \bar{\alpha}_t}} \epsilon_\theta(x_t, t)\right)
+\end{equation}
+
+Where $\epsilon_\theta(x_t, t)$ is the output of the neural network which holds the predicted noise added to $x_0$.
+
+\subsubsection*{Training Objective}
+
+The model is trained to predict the noise added to data:
+
+\begin{equation}
+\mathcal{L} = \mathbb{E}_{x_0, t, \epsilon} \left[ \| \epsilon - \epsilon_\theta(x_t, t) \|^2 \right]
+\end{equation}
+
+This is a mean squared error (MSE) loss.
+
+\subsubsection*{Sampling (Generation)}
+
+To generate new samples:
+
+\begin{enumerate}
+    \item Start from Gaussian noise:
+    \[
+    x_T \sim \mathcal{N}(0, I)
+    \]
+
+    \item Iteratively denoise:
+    \begin{equation}
+    x_{t-1} = \frac{1}{\sqrt{\alpha_t}} \left(x_t - \frac{1 - \alpha_t}{\sqrt{1 - \bar{\alpha}_t}} \epsilon_\theta(x_t, t)\right) + \sigma_t z
+    \end{equation}
+    where $z \sim \mathcal{N}(0, I)$ (except at final step)
+
+    \item After all steps, obtain $x_0$, a generated sample
+\end{enumerate}
 
 \section{High-Level Design Decisions}
 \subsection{Why latent diffusion?}
@@ -57,17 +141,6 @@ Diffusion in discrete token space is possible but considerably harder to stabili
     \item Gaussian corruption is natural in continuous embedding space.
     \item Classifier guidance is easy to apply as a differentiable latent perturbation.
     \item The decoder can be trained separately as an embedding-to-sequence model.
-\end{itemize}
-
-\subsection{Why train a decoder?}
-ChemBERTa-2 is an encoder, not a generator. Therefore, if the diffusion model outputs a latent embedding that should correspond to a valid molecule, a dedicated decoder must learn to map that embedding back to a SMILES sequence.
-
-\subsection{Why BBBP first?}
-BBBP is a single-property binary benchmark. That makes it suitable for the first version of the pipeline because:
-\begin{itemize}
-    \item the property target is simple,
-    \item the guidance signal is easy to define,
-    \item evaluation is straightforward using success rate and classifier probability.
 \end{itemize}
 
 \section{Notation}
@@ -93,11 +166,15 @@ Each sample contains:
 \end{itemize}
 
 \subsection{Optional generative pretraining dataset}
-If available, pretrain the decoder and latent diffusion model on a larger unlabeled SMILES corpus, then fine-tune or guide on BBBP. Two setup options are:
+The current implementation trains the decoder and diffusion model on a large unlabeled molecular dataset (ZINC) to improve performance and generalization. The code uses the 250k\_zinc\_clean.csv dataset as the default for training the decoder and latent diffusion model.
+
+Two setup options are available:
 \begin{enumerate}
-    \item \textbf{Minimal setup:} train everything only on BBBP.
-    \item \textbf{Better setup:} pretrain the decoder and latent diffusion model on a large unlabeled SMILES collection; use BBBP for guidance and evaluation.
+    \item \textbf{Default setup (current implementation):} train the decoder and diffusion model on the ZINC dataset, using SELFIES for molecular representation to ensure validity, then fine-tune or apply guidance using BBBP data.
+    \item \textbf{Alternative setup:} train the decoder and latent diffusion model on a different large unlabeled SMILES/SELFIES corpus, then fine-tune on BBBP for property-guided generation.
 \end{enumerate}
+
+The current codebase uses SELFIES (Self-referencing Embedded Strings) instead of raw SMILES for decoding, which provides better molecular validity guarantees. The decoder is trained to reconstruct SELFIES sequences from ChemBERTa embeddings, with robustness enhancements through latent noise augmentation.
 
 \subsection{Data cleaning}
 Apply the same preprocessing to all SMILES:
@@ -142,76 +219,38 @@ Use the ChemBERTa-2 encoder in one of two modes:
 
 Recommended first version: freeze ChemBERTa-2 during diffusion training and decoder training, then optionally unfreeze top layers later.
 
-\section{Step 2: Trainable Embedding-to-SMILES Decoder}
+\section{Step 2: Trainable Embedding-to-SELFIES Decoder}
 \subsection{Purpose}
 The decoder learns the inverse mapping
 \[
-D_\psi: \mathbb{R}^{d} \rightarrow \text{SMILES sequence}.
+D_\psi: \mathbb{R}^{d} \rightarrow \text{SELFIES sequence}.
 \]
 
-It must take a continuous embedding that comes from ChemBERTa-2 (or from the denoised latent diffusion model) and produce a valid SMILES string.
+It takes a continuous embedding from ChemBERTa-2 (or the denoised latent diffusion model) and produces a valid SELFIES string, which can be converted back to SMILES. SELFIES (Self-referencing Embedded Strings) provides better molecular validity guarantees compared to direct SMILES generation.
 
-\subsection{Decoder architecture options}
-Recommended choices:
-\begin{enumerate}
-    \item \textbf{Transformer decoder} conditioned on the embedding.
-    \item \textbf{GRU/LSTM decoder} conditioned on the embedding.
-\end{enumerate}
+\subsection{Decoder architecture}
+The decoder is a Transformer decoder that reconstructs SELFIES sequences from ChemBERTa embeddings. Each training example follows:
 
-For a modern baseline, use a Transformer decoder.
-
-\subsection{Conditioning mechanism}
-Let $z \in \mathbb{R}^{d}$ be the molecular embedding. The decoder can condition on $z$ in one of three ways:
-\begin{enumerate}
-    \item initialize the decoder memory with a projection of $z$,
-    \item prepend a learned prefix derived from $z$,
-    \item use cross-attention over one or more projected latent tokens.
-\end{enumerate}
-
-A robust design is:
-\begin{align*}
-M &= W_m z + b_m, \\
-M &\in \mathbb{R}^{m \times d_{model}},
-\end{align*}
-where $M$ is reshaped into $m$ memory tokens and provided to the Transformer decoder as encoder memory.
-
-\subsection{Autoregressive decoding}
-The decoder generates tokens left-to-right:
 \[
-p_\psi(x\mid z) = \prod_{i=1}^{L} p_\psi(t_i \mid t_{<i}, z).
+\text{ChemBERTa embedding} \rightarrow \text{SELFIES tokens}
 \]
 
-\subsection{Training objective}
-Use teacher forcing with cross-entropy loss:
+During training, the decoder is given earlier SELFIES tokens and learns to predict the next token in a standard autoregressive setup.
+
+\subsection{Robustness through latent noise augmentation}
+To make the decoder robust to diffusion outputs that may not exactly match training embeddings, it is trained simultaneously on both clean and noisy embeddings:
+
+\begin{itemize}
+    \item \textbf{Clean reconstruction:} reconstruct SELFIES from the original ChemBERTa embedding $z_0$
+    \item \textbf{Robust reconstruction:} reconstruct SELFIES from a perturbed embedding $\tilde z = z_0 + \sigma u$ where $u \sim \mathcal{N}(0,I)$
+\end{itemize}
+
+The total decoder loss combines both terms:
 \[
-\mathcal{L}_{\text{dec}} = -\mathbb{E}_{x \sim \mathcal D} \sum_{i=1}^{L} \log p_\psi(t_i \mid t_{<i}, z_0).
+\mathcal{L}_{\text{decoder}} = \mathcal{L}_{\text{clean}} + \beta \mathcal{L}_{\text{robust}}
 \]
 
-\subsection{Reconstruction robustness}
-To make the decoder work on diffusion outputs rather than only exact encoder embeddings, train with latent corruption:
-\[
-\tilde z = z_0 + \sigma u, \qquad u \sim \mathcal N(0,I), \quad \sigma \sim \mathcal S.
-\]
-Then train the decoder to reconstruct the same SMILES from slightly perturbed embeddings:
-\[
-\mathcal{L}_{\text{robust-dec}} = -\mathbb{E}_{x} \sum_{i=1}^{L} \log p_\psi(t_i \mid t_{<i}, \tilde z).
-\]
-
-This is important because the final denoised embedding $\hat z_0$ will not exactly match the original ChemBERTa-2 embedding of any training sample.
-
-\subsection{Optional semantic consistency loss}
-To encourage decoded sequences to preserve embedding semantics, re-encode the decoded SMILES:
-\[
-\hat z = E(\hat x).
-\]
-Then use a latent consistency loss:
-\[
-\mathcal{L}_{\text{latent-cons}} = \|\hat z - z_0\|_2^2.
-\]
-If argmax decoding is used, this loss is not directly differentiable; it can be approximated with straight-through estimators or omitted in the first version.
-
-\subsection{Optional validity-aware training}
-A simple strategy is to filter invalid outputs and continue training on difficult cases. Another option is to use sequence-level reinforcement fine-tuning with a reward for valid SMILES, but this is not necessary in the first implementation.
+The noise standard deviation $\sigma$ is set small enough to keep embeddings close to real molecules but large enough to improve robustness to latent-space variations.
 
 \section{Step 3: Latent Diffusion Model}
 \subsection{Latent variables}
@@ -250,18 +289,13 @@ For a first project version, two valid choices are:
 If the goal is to stay closest to the earlier plan, use \textbf{unconditional latent diffusion plus guidance at inference time}.
 
 \subsection{Diffusion backbone}
-Because the latent is a fixed-dimensional vector, the denoiser backbone can be:
-\begin{itemize}
-    \item an MLP with timestep embedding,
-    \item a Transformer over latent chunks,
-    \item a 1D U-Net if the embedding is reshaped into a sequence.
-\end{itemize}
+The denoiser is implemented as a residual MLP that takes the noisy latent vector and timestep embedding as input:
 
-A strong and simple choice is an MLP residual network:
 \[
-\epsilon_\theta(z_t,t) = \text{MLP}_{\theta}([z_t; e_t]),
+\epsilon_\theta(z_t,t) = \text{MLP}_{\theta}([z_t; e_t])
 \]
-where $e_t$ is a sinusoidal or learned timestep embedding.
+
+where $e_t$ is a sinusoidal timestep embedding. This architecture is chosen for its simplicity and effectiveness on fixed-dimensional latent vectors.
 
 \subsection{Training objective}
 Train with standard noise prediction loss:
@@ -276,94 +310,62 @@ If conditioning on a BBBP label $y$ during training:
 \]
 This enables classifier-free guidance later if desired.
 
-\section{Step 4: BBBP Property Classifier}
-\subsection{Role of the classifier}
-The pretrained classifier is used in two places:
-\begin{enumerate}
-    \item to guide diffusion sampling toward BBBP-positive molecules,
-    \item to evaluate the final generated SMILES.
-\end{enumerate}
+\section{Step 4: Latent Property Head for Guidance}
+\subsection{Role of the latent property head}
+The latent property head is a lightweight classifier trained on ChemBERTa embeddings to predict BBBP scores. It serves as a differentiable surrogate for the final BBBP classifier, enabling gradient-based guidance during diffusion sampling.
 
-\subsection{Classifier interface}
-Assume a pretrained classifier:
-\[
-f_\phi(x) = p(y{=}1\mid x),
-\]
-where $x$ is a SMILES string.
+The property head learns to answer: \textit{does this latent embedding look like it came from a BBBP-positive molecule?}
 
-Optionally, expose logits:
-\[
-\ell_\phi(x) \in \mathbb{R}.
-\]
+\subsection{Training the latent property head}
+The property head is trained on real molecule embeddings with BBBP labels:
 
-\subsection{Differentiable guidance pathway}
-Since the classifier consumes SMILES while the diffusion model works in latent space, guidance requires a bridge. There are two implementation routes:
-\begin{enumerate}
-    \item \textbf{Latent-space property head:} train a small differentiable predictor $g_\omega(z)$ to mimic the classifier on embeddings.
-    \item \textbf{Decoder-based approximate guidance:} decode intermediate latents to SMILES and score them with the classifier, then use non-differentiable reweighting or ranking.
-\end{enumerate}
-
-Recommended first version: use a latent-space property head for differentiable guidance.
-
-\subsection{Latent-space property head}
-Construct a lightweight regressor/classifier:
-\[
-g_\omega(z) \approx f_\phi(D_\psi(z))
-\]
-trained on training embeddings with labels or classifier scores.
-
-Training loss:
 \[
 \mathcal{L}_{\text{head}} = \mathbb{E}_{(x,y)}\left[ \text{BCE}(g_\omega(E(x)), y) \right]
 \]
-or distillation loss:
+
+Alternatively, it can be trained by distilling from a pretrained BBBP classifier:
+
 \[
-\mathcal{L}_{\text{distill}} = \mathbb{E}_{x}\left[ \big(g_\omega(E(x)) - f_\phi(x)\big)^2 \right].
+\mathcal{L}_{\text{distill}} = \mathbb{E}_{x}\left[ \big(g_\omega(E(x)) - f_\phi(x)\big)^2 \right]
 \]
 
-This preserves the original design idea while making latent guidance practical.
+\subsection{Two-layer BBBP preference}
+The implemented pipeline applies BBBP preference at two levels:
 
-\section{Step 5: Guided Sampling}
-\subsection{Unguided reverse step}
-With a standard DDPM parameterization, a reverse step is:
-\[
-z_{t-1} = \frac{1}{\sqrt{\alpha_t}}\left(z_t - \frac{1-\alpha_t}{\sqrt{1-\bar\alpha_t}}\epsilon_\theta(z_t,t)\right) + \sigma_t \xi,
-\]
-where $\xi \sim \mathcal N(0,I)$.
+\begin{enumerate}
+    \item \textbf{Latent guidance:} During diffusion sampling, gradients from the property head nudge the denoising trajectory toward BBBP-positive regions
+    \item \textbf{Final reranking:} Among decoded candidates, prefer chemically valid molecules with higher BBBP scores
+\end{enumerate}
 
-\subsection{Classifier guidance in latent space}
-Use the latent property head $g_\omega(z_t)$ to bias the denoising trajectory toward BBBP-positive samples.
+\section{Step 5: Guided Sampling and Candidate Selection}
+\subsection{Guided reverse diffusion}
+During sampling, the diffusion model performs guided denoising using the latent property head:
 
-Define the guidance score:
 \[
-S(z_t) = \log g_\omega(z_t)
-\]
-or, for numerical stability, use the positive logit directly. Then compute the gradient:
-\[
-\nabla_{z_t} S(z_t).
+z_{t-1} = \text{ReverseStep}(z_t) + \lambda_t \nabla_{z_t} \log g_\omega(z_t)
 \]
 
-The guided update becomes:
-\[
-z_{t-1} = \text{ReverseStep}(z_t) + \lambda_t \nabla_{z_t} S(z_t),
-\]
-where $\lambda_t$ controls guidance strength.
+The guidance strength $\lambda_t$ follows a schedule that applies stronger guidance at middle-to-late denoising steps.
 
-\subsection{Guidance schedule}
-Use stronger guidance at middle-to-late denoising steps and weaker guidance at very noisy steps. One possible schedule is:
+\subsection{Multiple candidates and RDKit validation}
+For each sampled latent embedding, the decoder generates multiple SELFIES candidates. Each candidate undergoes a three-layer RDKit validation:
+
+\begin{enumerate}
+    \item \textbf{SMILES parsing:} Convert SELFIES to SMILES and attempt to build a molecule object
+    \item \textbf{Sanitization:} Apply RDKit's chemistry normalization and valence checks
+    \item \textbf{Chemistry consistency:} Additional checks for valence, aromaticity, and structural validity
+\end{enumerate}
+
+Only candidates passing all checks are marked as chemically valid.
+
+\subsection{Candidate reranking}
+Candidates are selected using a hierarchical ranking that prioritizes chemical validity over BBBP score:
+
 \[
-\lambda_t = \lambda_{\max}\left(1 - \frac{t}{T}\right)^\gamma.
+\text{rank} = (\text{parse\_success}, \text{sanitization\_success}, \text{consistency\_success}, \text{bbbp\_score})
 \]
 
-\subsection{Sampling procedure}
-Start from:
-\[
-z_T \sim \mathcal N(0,I).
-\]
-Then perform guided reverse denoising until $\hat z_0$ is obtained. Finally decode:
-\[
-\hat x = D_\psi(\hat z_0).
-\]
+This ensures chemically invalid candidates cannot beat valid ones, even with higher BBBP scores. The BBBP score is computed by re-encoding the valid SMILES through ChemBERTa and applying the classifier.
 
 \section{Step 6: End-to-End Training Plan}
 The full system is easier to train in stages.
@@ -417,10 +419,10 @@ Metrics:
 \subsection{B. Generation quality}
 For generated molecules, report:
 \begin{itemize}
-    \item \textbf{Validity:} fraction of generated SMILES that are chemically valid,
-    \item \textbf{Uniqueness:} fraction of unique valid molecules,
-    \item \textbf{Novelty:} fraction not seen in the training set,
-    \item \textbf{Diversity:} internal diversity or scaffold diversity.
+    \item \textbf{RDKit validity:} fraction passing all three validation layers (parsing, sanitization, chemistry consistency)
+    \item \textbf{Uniqueness:} fraction of unique valid molecules
+    \item \textbf{Novelty:} fraction not seen in the training set
+    \item \textbf{Diversity:} internal diversity or scaffold diversity
 \end{itemize}
 
 \subsection{C. BBBP property success}
@@ -589,12 +591,13 @@ z_{t-1} = \text{ReverseStep}(z_t) + \lambda_t\nabla_{z_t}\log g_\omega(z_t).
     \item Load BBBP SMILES and labels.
     \item Tokenize with ChemBERTa-2 tokenizer.
     \item Encode all SMILES to pooled embeddings.
-    \item Train embedding-to-SMILES decoder with noisy latent augmentation.
-    \item Train latent diffusion on ChemBERTa-2 embeddings.
-    \item Train a latent BBBP head or distill from a pretrained BBBP classifier.
-    \item Sample from the diffusion model with classifier guidance in latent space.
-    \item Decode sampled latents to SMILES.
-    \item Filter invalid molecules.
+    \item Train embedding-to-SELFIES decoder with latent noise augmentation (clean + robust training).
+    \item Train latent diffusion model (residual MLP denoiser) on ChemBERTa embeddings.
+    \item Train latent BBBP property head for guidance.
+    \item Sample from diffusion model with latent property head guidance.
+    \item Decode sampled latents to multiple SELFIES candidates.
+    \item Convert to SMILES and apply RDKit validation (parsing, sanitization, chemistry consistency).
+    \item Rerank candidates prioritizing RDKit validity, then BBBP score.
     \item Evaluate validity, uniqueness, novelty, diversity, and BBBP success rate.
 \end{enumerate}
 
@@ -603,13 +606,25 @@ To reduce debugging difficulty, run experiments in this order:
 \begin{enumerate}
     \item Train and validate the decoder alone on true ChemBERTa-2 embeddings.
     \item Train the diffusion model and verify it can reconstruct embedding statistics.
-    \item Decode unguided diffusion samples and check validity.
-    \item Add the latent BBBP head.
+    \item Decode unguided diffusion samples and check RDKit validity.
+    \item Add the latent BBBP property head.
     \item Turn on weak guidance first, then sweep guidance strength.
     \item Compare unguided vs guided generation on BBBP probability and diversity.
 \end{enumerate}
 
 \section{Conclusion}
-This project is a coherent and implementable version of property-guided molecule generation in a sequence-only setting. The key technical requirement introduced by the use of ChemBERTa-2 embeddings is the need for a decoder that maps latent embeddings back to valid SMILES. Once that decoder is trained robustly, the overall system becomes a practical latent diffusion pipeline with property guidance and end-to-end evaluation on generated molecules.
+This project implements a practical latent diffusion pipeline for property-guided molecule generation using a sequence-only approach. The key insight is learning a good continuous representation of molecules with ChemBERTa-2, generating new points in that representation space, and decoding them back into valid molecular strings using SELFIES.
+
+The implemented design follows:
+\begin{itemize}
+    \item A frozen pretrained ChemBERTa-family encoder mapping SMILES to continuous embeddings
+    \item A trainable embedding-to-SELFIES Transformer decoder with robustness enhancements
+    \item An unconditional latent diffusion model trained on ChemBERTa embeddings
+    \item A latent property head for differentiable guidance during sampling
+    \item RDKit validation and candidate reranking for chemical validity
+    \item A BBBP classifier for final property scoring
+\end{itemize}
+
+The end-to-end flow ensures molecular validity through SELFIES representation and RDKit validation, while achieving property guidance through latent-space optimization.
 
 \end{document}

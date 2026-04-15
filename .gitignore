@@ -7,3 +7,7 @@ venv/
 embs/
 models/
 clusters/
+data/
+checkpoints/
+artifact*/
+__pycache__/

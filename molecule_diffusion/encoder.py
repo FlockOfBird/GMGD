@@ -38,7 +38,7 @@ class PretrainedChemBERTaEncoder(nn.Module):
 @dataclass
 class EncodedSplit:
     smiles: list[str]
-    labels: torch.Tensor
+    labels: torch.Tensor | None
     input_ids: torch.Tensor
     attention_mask: torch.Tensor
     embeddings: torch.Tensor
@@ -52,7 +52,9 @@ def encode_dataframe(
     device: torch.device,
 ) -> EncodedSplit:
     smiles = dataframe[data_config.smiles_column].astype(str).tolist()
-    labels = torch.tensor(dataframe[data_config.label_column].astype(float).tolist(), dtype=torch.float32)
+    labels = None
+    if data_config.label_column is not None:
+        labels = torch.tensor(dataframe[data_config.label_column].astype(float).tolist(), dtype=torch.float32)
     tokenized = tokenize_smiles(smiles, tokenizer, data_config)
     all_embeddings: list[torch.Tensor] = []
     encoder.eval()
