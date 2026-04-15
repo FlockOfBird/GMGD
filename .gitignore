@@ -10,4 +10,5 @@ clusters/
 data/
 checkpoints/
 artifact*/
+artifacts/
 __pycache__/
