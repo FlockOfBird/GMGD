@@ -1,0 +1,16 @@
+# Virtual environments
+env/
+venv/
+.venv/
+
+# Project outputs
+embs/
+models/
+clusters/
+data/
+checkpoints/
+artifact*/
+artifacts/
+__pycache__/
+*.csv
+*.pt
